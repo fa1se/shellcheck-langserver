@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+
+# Copyright (c) 2026 fa1se
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import shlex
+import sys
+import typing
+from asyncio.subprocess import PIPE, create_subprocess_exec
+from functools import partial
+
+
+class ShellCheckReplacement(typing.TypedDict):
+    precedence: int
+    insertionPoint: typing.Literal["beforeStart", "afterEnd"]
+    line: int  # one-based
+    endLine: int
+    column: int
+    endColumn: int
+    replacement: str
+
+
+class ShellCheckFix(typing.TypedDict):
+    replacements: list[ShellCheckReplacement]
+
+
+ShellCheckLevel = typing.Literal[
+    "error",
+    "warning",
+    "info",
+    "style",
+]
+
+
+class ShellCheckComment(typing.TypedDict):
+    file: str
+    line: int  # one-based
+    endLine: int
+    column: int
+    endColumn: int
+    level: ShellCheckLevel
+    code: int
+    message: str
+    fix: ShellCheckFix | None
+
+
+class ShellCheckJson1(typing.TypedDict):
+    comments: list[ShellCheckComment]
+
+
+DocumentUri: typing.TypeAlias = str
+
+
+class TextDocumentIdentifier(typing.TypedDict):
+    uri: DocumentUri
+
+
+class TextDocumentItem(typing.TypedDict):
+    uri: DocumentUri
+    text: str
+
+
+class VersionedTextDocumentIdentifier(typing.TypedDict):
+    uri: DocumentUri
+    version: int
+
+
+class Position(typing.TypedDict):
+    line: int  # zero-based
+    character: int
+
+
+class Range(typing.TypedDict):
+    start: Position
+    end: Position
+
+
+DiagnosticSeverity = typing.Literal[
+    1,  # Error
+    2,  # Warning
+    3,  # Information
+    4,  # Hint
+]
+
+
+class DiagnosticUserData(typing.TypedDict):
+    actions: list[CodeAction]
+
+
+class Diagnostic(typing.TypedDict):
+    range: Range
+    severity: typing.NotRequired[DiagnosticSeverity]
+    code: typing.NotRequired[int | str]
+    source: typing.NotRequired[str]
+    message: str
+    data: typing.NotRequired[DiagnosticUserData]
+
+
+class PublishDiagnosticsParams(typing.TypedDict):
+    uri: DocumentUri
+    version: typing.NotRequired[int]
+    diagnostics: list[Diagnostic]
+
+
+class DidOpenTextDocumentParams(typing.TypedDict):
+    textDocument: TextDocumentItem
+
+
+class TextDocumentContentChangeEvent(typing.TypedDict):
+    text: str
+
+
+class DidChangeTextDocumentParams(typing.TypedDict):
+    textDocument: VersionedTextDocumentIdentifier
+    contentChanges: list[TextDocumentContentChangeEvent]
+
+
+class DidSaveTextDocumentParams(typing.TypedDict):
+    textDocument: TextDocumentIdentifier
+    text: typing.NotRequired[str]
+
+
+class DidCloseTextDocumentParams(typing.TypedDict):
+    textDocument: TextDocumentIdentifier
+
+
+class TextEdit(typing.TypedDict):
+    range: Range
+    newText: str
+
+
+class WorkspaceEdit(typing.TypedDict):
+    changes: typing.NotRequired[dict[DocumentUri, list[TextEdit]]]
+
+
+CodeActionKind = typing.Literal[
+    "",
+    "quickfix",
+    "source.fixAll",
+]
+
+
+class CodeAction(typing.TypedDict):
+    title: str
+    kind: typing.NotRequired[CodeActionKind]
+    diagnostics: typing.NotRequired[list[Diagnostic]]
+    edit: WorkspaceEdit
+
+
+class CodeActionContext(typing.TypedDict):
+    diagnostics: list[Diagnostic]
+    only: typing.NotRequired[list[CodeActionKind]]
+
+
+class CodeActionParams(typing.TypedDict):
+    textDocument: TextDocumentIdentifier
+    range: Range
+    context: CodeActionContext
+
+
+class CodeActionOptions(typing.TypedDict):
+    codeActionKinds: typing.NotRequired[list[CodeActionKind]]
+
+
+TextDocumentSyncKind = typing.Literal[
+    0,  # None
+    1,  # Full
+    2,  # Incremental
+]
+
+
+class TextDocumentSyncOptions(typing.TypedDict):
+    openClose: typing.NotRequired[bool]
+    change: typing.NotRequired[TextDocumentSyncKind]
+
+
+class ServerCapabilities(typing.TypedDict):
+    textDocumentSync: typing.NotRequired[TextDocumentSyncOptions | TextDocumentSyncKind]
+    codeActionProvider: typing.NotRequired[bool | CodeActionOptions]
+
+
+class ServerInfo(typing.TypedDict):
+    name: str
+    version: typing.NotRequired[str]
+
+
+class InitializeResult(typing.TypedDict):
+    capabilities: ServerCapabilities
+    serverInfo: typing.NotRequired[ServerInfo]
+
+
+class RequestMessage(typing.TypedDict):
+    jsonrpc: typing.Literal["2.0"]
+    id: int | str
+    method: str
+    params: typing.NotRequired[list | dict]
+
+
+class NotificationMessage(typing.TypedDict):
+    jsonrpc: typing.Literal["2.0"]
+    method: str
+    params: typing.NotRequired[list | dict]
+
+
+class ResponseMessage(typing.TypedDict):
+    jsonrpc: typing.Literal["2.0"]
+    id: int | str | None
+    result: typing.NotRequired[typing.Any]
+    error: typing.NotRequired[typing.Any]
+
+
+def to_diagnostics(
+    json1: ShellCheckJson1,
+    uri: DocumentUri,
+    text: str,
+) -> list[Diagnostic]:
+    comments = json1["comments"]
+    return [to_diagnostic(comment, uri, text) for comment in comments]
+
+
+def to_diagnostic(
+    comment: ShellCheckComment,
+    uri: DocumentUri,
+    text: str,
+) -> Diagnostic:
+    code = f"SC{comment['code']}"
+    range_ = to_range(comment)
+    severity_map: dict[ShellCheckLevel, DiagnosticSeverity] = {
+        "error": 1,
+        "warning": 2,
+        "info": 3,
+        "style": 4,
+    }
+    severity = severity_map[comment["level"]]
+    diagnostic: Diagnostic = {
+        "code": code,
+        "message": f"{code}: {comment['message']}",
+        "severity": severity,
+        "range": range_,
+        "source": "shellcheck",
+    }
+    actions: list[CodeAction] = []
+    if fix := comment["fix"]:
+        replacements = fix["replacements"]
+        changes: list[TextEdit] = [
+            {
+                "range": to_range(replacement),
+                "newText": replacement["replacement"],
+            }
+            for replacement in replacements
+        ]
+        apply_fix: CodeAction = {
+            "title": f"Apply fix for {code}",
+            "kind": "quickfix",
+            "diagnostics": [
+                diagnostic.copy(),
+            ],
+            "edit": {
+                "changes": {
+                    uri: changes,
+                },
+            },
+        }
+        actions.append(apply_fix)
+    if severity > 1:
+        line = range_["start"]["line"]
+        position: Position = {
+            "line": line,
+            "character": 0,
+        }
+        indent = text.split("\n", maxsplit=line + 1)[line]
+        indent = indent[: len(indent) - len(indent.lstrip())]
+        change: TextEdit = {
+            "range": {
+                "start": position,
+                "end": position,
+            },
+            "newText": f"{indent}# shellcheck disable={code}\n",
+        }
+        disable_line: CodeAction = {
+            "title": f"Disable {code} for line",
+            "kind": "quickfix",
+            "diagnostics": [
+                diagnostic.copy(),
+            ],
+            "edit": {
+                "changes": {
+                    uri: [
+                        change,
+                    ],
+                }
+            },
+        }
+        actions.append(disable_line)
+    if actions:
+        data: DiagnosticUserData = {
+            "actions": actions,
+        }
+        diagnostic["data"] = data
+    return diagnostic
+
+
+def to_range(position: ShellCheckComment | ShellCheckReplacement) -> Range:
+    return {
+        "start": {
+            "line": position["line"] - 1,
+            "character": position["column"] - 1,
+        },
+        "end": {
+            "line": position["endLine"] - 1,
+            "character": position["endColumn"] - 1,
+        },
+    }
+
+
+async def schedule_shellcheck(
+    tasks: dict[DocumentUri, asyncio.Task],
+    shellcheck,
+    push,
+    uri: DocumentUri,
+    text: str,
+    version: int | None = None,
+    debounce: float = 0,
+):
+    async def delay():
+        if debounce > 0:
+            try:
+                await asyncio.sleep(debounce)
+            except asyncio.CancelledError:
+                debug("task cancelled, uri: %s", uri)
+                return
+        await asyncio.shield(invoke())
+
+    async def invoke():
+        json1 = await shellcheck(text)
+        if json1 is None:
+            return
+        diagnostics = to_diagnostics(json1, uri, text)
+        await notify_publish_diagnostics(push, uri, diagnostics, version=version)
+
+    if uri in tasks:
+        tasks[uri].cancel()
+    tasks[uri] = asyncio.create_task(delay())
+    # race-free gc
+    for uri, task in list(tasks.items()):
+        if task.done():
+            tasks.pop(uri)
+
+
+async def shellcheck(
+    text: str,
+    cmd: list[str] | None = None,
+) -> ShellCheckJson1 | None:
+    argv = cmd or ["shellcheck"]
+    argv = [*argv, "-f", "json1", "-"]
+    proc = await create_subprocess_exec(*argv, stdin=PIPE, stdout=PIPE, stderr=PIPE)
+    stdout, stderr = await proc.communicate(text.encode())
+    debug("shellcheck stdout: %s, stderr: %s", stdout, stderr)
+    if proc.returncode not in {0, 1}:
+        error("shellcheck bad status: %d", proc.returncode)
+        return None
+    try:
+        json1: ShellCheckJson1 = json.loads(stdout)
+        assert isinstance(json1, dict)
+    except (ValueError, AssertionError):
+        error("shellcheck bad output: %s", stdout)
+        return None
+    return json1
+
+
+async def notify_publish_diagnostics(
+    push,
+    uri: DocumentUri,
+    diagnostics: list[Diagnostic],
+    version: int | None = None,
+):
+    params: PublishDiagnosticsParams = {
+        "uri": uri,
+        "diagnostics": diagnostics,
+    }
+    if version is not None:
+        params["version"] = version
+    await push("textDocument/publishDiagnostics", params)
+
+
+async def handle_initialize(_params, reply, version: str | None = None):
+    server_version = "0.1"
+    if version:
+        server_version = f"{server_version} (shellcheck {version})"
+    result: InitializeResult = {
+        "capabilities": {
+            "textDocumentSync": {
+                "change": 1,
+                "openClose": True,
+            },
+            "codeActionProvider": {
+                "codeActionKinds": [
+                    "quickfix",
+                ],
+            },
+        },
+        "serverInfo": {
+            "name": "shellcheck-langserver",
+            "version": server_version,
+        },
+    }
+    await reply(result)
+
+
+async def handle_shutdown(_params, reply):
+    await reply(None)
+
+
+async def handle_did_open(params: DidOpenTextDocumentParams, lint):
+    uri = params["textDocument"]["uri"]
+    text = params["textDocument"]["text"]
+    await lint(uri, text)
+
+
+async def handle_did_change(params: DidChangeTextDocumentParams, lint):
+    uri = params["textDocument"]["uri"]
+    version = params["textDocument"]["version"]
+    changes = params["contentChanges"]
+    if not changes:
+        return
+    text = changes[-1]["text"]
+    await lint(uri, text, version=version, debounce=0.25)
+
+
+async def handle_did_save(params: DidSaveTextDocumentParams, lint):
+    uri = params["textDocument"]["uri"]
+    text = params.get("text", None)
+    if text is None:
+        return
+    await lint(uri, text, debounce=0.25)
+
+
+async def handle_did_close(params: DidCloseTextDocumentParams, push):
+    uri = params["textDocument"]["uri"]
+    await notify_publish_diagnostics(push, uri, [])
+
+
+async def handle_code_action(params: CodeActionParams, reply):
+    context = params["context"]
+    diagnostics = context["diagnostics"]
+    only = context.get("only", None)
+    if only and "quickfix" not in only:
+        await reply([])
+        return
+    actions: list[CodeAction] = []
+    for diagnostic in diagnostics:
+        if data := diagnostic.get("data", None):
+            actions.extend(data["actions"])
+    await reply(actions)
+
+
+async def read_headers(reader: asyncio.StreamReader) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    while line := (await reader.readuntil(b"\n")).decode().strip():
+        name, sep, value = line.partition(":")
+        if not sep:
+            continue
+        name = name.strip().lower()
+        value = value.strip()
+        headers[name] = value
+    debug("headers: %s", headers)
+    return headers
+
+
+async def read_request(reader: asyncio.StreamReader):
+    while headers := await read_headers(reader):
+        try:
+            content_length = int(headers["content-length"])
+            assert content_length > 0
+        except (KeyError, ValueError, AssertionError):
+            warning("bad content-length")
+            continue
+        content = await reader.readexactly(content_length)
+        try:
+            request: RequestMessage = json.loads(content)
+            assert isinstance(request, dict)
+        except (ValueError, AssertionError):
+            warning("malformed body: %s", content)
+            continue
+        debug("request: %s", request)
+        yield request
+
+
+async def write_response(
+    lock: asyncio.Lock,
+    writer: asyncio.StreamWriter,
+    req_id,
+    result,
+):
+    message: ResponseMessage = {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": result,
+    }
+    debug("response: %s", message)
+    await write_message(lock, writer, message)
+
+
+async def write_notification(
+    lock: asyncio.Lock,
+    writer: asyncio.StreamWriter,
+    method,
+    params,
+):
+    message: NotificationMessage = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    }
+    debug("notification: %s", message)
+    await write_message(lock, writer, message)
+
+
+async def write_message(
+    lock: asyncio.Lock,
+    writer: asyncio.StreamWriter,
+    message: ResponseMessage | NotificationMessage,
+):
+    content = json.dumps(message).encode()
+    content_length = len(content)
+    async with lock:
+        writer.write(f"Content-Length: {content_length}\r\n".encode())
+        writer.write("\r\n".encode())
+        writer.write(content)
+        await writer.drain()
+
+
+async def serve(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    shellcheck,
+    version: str | None = None,
+):
+    lock = asyncio.Lock()
+    reply = partial(write_response, lock, writer)
+    push = partial(write_notification, lock, writer)
+    tasks: dict[DocumentUri, asyncio.Task] = {}
+    lint = partial(schedule_shellcheck, tasks, shellcheck, push)
+    async for request in read_request(reader):
+        method = request["method"]
+        params: typing.Any = request.get("params", None)
+        req_id = request.get("id", None)
+        if method == "initialize":
+            await handle_initialize(params, partial(reply, req_id), version)
+        elif method == "shutdown":
+            await handle_shutdown(params, partial(reply, req_id))
+            return
+        elif method == "textDocument/didOpen":
+            await handle_did_open(params, lint)
+        elif method == "textDocument/didChange":
+            await handle_did_change(params, lint)
+        elif method == "textDocument/didSave":
+            await handle_did_save(params, lint)
+        elif method == "textDocument/didClose":
+            await handle_did_close(params, push)
+        elif method == "textDocument/codeAction":
+            await handle_code_action(params, partial(reply, req_id))
+        else:
+            debug("discard: %s", method)
+
+
+async def connect_stdio():
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    reader_prot = asyncio.StreamReaderProtocol(reader)
+    await loop.connect_read_pipe(lambda: reader_prot, sys.stdin)
+    mixin = asyncio.streams.FlowControlMixin
+    writer_trans, writer_proto = await loop.connect_write_pipe(mixin, sys.stdout)
+    writer = asyncio.StreamWriter(writer_trans, writer_proto, None, loop)
+    return reader, writer
+
+
+async def shellcheck_version(program: str = "shellcheck") -> str | None:
+    argv = [program, "-V"]
+    proc = await create_subprocess_exec(*argv, stdin=PIPE, stdout=PIPE, stderr=PIPE)
+    stdout, stderr = await proc.communicate()
+    if proc.returncode == 0:
+        for line in stdout.decode().splitlines():
+            if line.startswith("version:"):
+                return line.split(":", 1)[1].strip()
+        debug("shellcheck -V: %s", stdout)
+    warning("no version, status: %d, stderr: %s", proc.returncode, stderr)
+    return None
+
+
+def get_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "-e",
+        "--exec",
+        default="shellcheck",
+        metavar="command",
+        help="command to execute as shellcheck, optionally with arguments",
+    )
+    return parser.parse_args()
+
+
+def setup_logging():
+    logger = logging.getLogger(__name__)
+    level = logging.WARNING
+    handler = logging.StreamHandler(sys.stderr)
+    if enable_debug := os.getenv("SCLS_DEBUG"):
+        level = logging.DEBUG
+        if "/" in enable_debug:
+            handler = logging.FileHandler(enable_debug)
+    logger.setLevel(level)
+    fmt = r"%(levelname)s %(asctime)s.%(msecs)03d %(message)s"
+    datefmt = r"%Y-%m-%d %H:%M:%S"
+    formatter = logging.Formatter(fmt=fmt, datefmt=datefmt)
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+
+
+error = logging.getLogger(__name__).error
+warning = logging.getLogger(__name__).warning
+debug = logging.getLogger(__name__).debug
+
+
+async def main():
+    setup_logging()
+    args = get_args()
+    exec_ = shlex.split(args.exec)
+    version = await shellcheck_version(exec_[0])
+    shellcheck_ = partial(shellcheck, cmd=exec_)
+    reader, writer = await connect_stdio()
+    try:
+        await serve(reader, writer, shellcheck_, version)
+    except (
+        KeyboardInterrupt,
+        asyncio.CancelledError,
+        asyncio.IncompleteReadError,
+    ) as e:
+        debug("exit: %r", e)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
