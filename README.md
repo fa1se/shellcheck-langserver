@@ -17,7 +17,7 @@ Prerequisites:
 * Python 3.9+
 
 ```bash
-install -Dm 755 ./shellcheck-langserver ~/.local/bin/
+mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/fa1se/shellcheck-langserver/refs/heads/master/shellcheck-langserver -o ~/.local/bin/shellcheck-langserver && chmod +x ~/.local/bin/shellcheck-langserver
 ```
 
 ## Setup
